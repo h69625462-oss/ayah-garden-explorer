@@ -4,13 +4,14 @@
  * `scripts/build-qa-bank.py`). The app searches the list of questions, then opens the one
  * small file that holds the answer. Also reads a question typed with slips of the keyboard.
  */
-import { buildQueryTerms, normalizeArabic, pickExcerpts, stem, wordsOf, type CorpusEntry } from "./ask-illuminated";
-import { isSpokenWord, understandQuestion, type QuestionKind } from "./illuminated-question";
+import { normalizeArabic, pickExcerpts, stem, type CorpusEntry } from "./ask-illuminated";
+import { hasAnswerCue, isSpokenWord, understandQuestion, type QuestionFocus, type QuestionKind } from "./illuminated-question";
+import { meaningOf, meaningsOf, readable, type Meaning } from "./question-words";
 import { TOPICS } from "./illuminated-topics";
 
-/** `f`: the sources that give rulings. `k`: the telling words of a prose passage, found beside its heading. */
+/** `f`: the sources that give rulings. `k`: the telling words of each answer, so a fact is found even when no stored question asks for it. */
 type BankFile = { s: string[]; f?: number[]; t: string[]; q: string[]; k?: string[]; m: [number, number, number, number][] };
-export type BankEntry = { id: number; question: string; source: string; sourceIndex: number; fiqh: boolean; section: string; file: number; at: number; words: string; ownWords?: string[][] };
+export type BankEntry = { id: number; question: string; source: string; sourceIndex: number; fiqh: boolean; section: string; file: number; at: number; keywords: string };
 export type Bank = { entries: BankEntry[]; vocabulary: Map<string, number>; stems: Set<string> };
 /** `direct`: the stored question asks the same thing. Otherwise it only covers the subject. */
 export type BankMatch = { entry: BankEntry; forward: number; reverse: number; direct: boolean };
@@ -32,7 +33,7 @@ export function readBank(file: BankFile): Bank {
     const section = file.t[sectionIndex] ?? "";
     const norm = normalizeArabic(question);
     count(norm);
-    return { id, question, source: file.s[sourceIndex] ?? "", sourceIndex, fiqh: fiqh.has(sourceIndex), section, file: chunk, at, words: wordsOf(normalizeArabic(`${question} ${section} ${file.k?.[id] ?? ""}`)) };
+    return { id, question, source: file.s[sourceIndex] ?? "", sourceIndex, fiqh: fiqh.has(sourceIndex), section, file: chunk, at, keywords: file.k?.[id] ?? "" };
   });
   for (const section of file.t) count(normalizeArabic(section));
   // The subject list is trusted vocabulary too.
@@ -63,48 +64,162 @@ export async function readBankAnswer(entry: BankEntry): Promise<string> {
   return (await file)[entry.at] ?? "";
 }
 
-/** The question's own words, each with its other forms (verb forms, a name of origin). */
-function wordGroups(question: string): string[][] {
-  const forms = new Map<number, string[]>();
-  for (const term of buildQueryTerms(question)) if (term.original) forms.set(term.source, [...(forms.get(term.source) ?? []), term.text]);
-  return Array.from(forms.values());
+/** Words that turn a question into another one: the first is not the last, the longest is not the shortest. */
+const DECISIVE = new Set(["اول", "اخر", "طويل", "قصير", "كبير", "صغير", "اكثر", "اقل", "افضل", "اسرع", "ابعد", "اقرب", "اعلي", "ثاني", "ثالث", "رابع", "خامس"]);
+/** Words that only say what sort of thing is asked about; the books may leave them out. */
+const OPTIONAL = new Set(["قوم", "سنه", "يوم", "قائد", "مسلم", "اسلم", "صحابي", "خليفه", "شخص", "دوله", "مدينه", "عالم", "وقت", "اسلامي", "حدث"]);
+/** What a word is worth when it is found in the question itself, its chapter, or only in the answer. */
+const IN_QUESTION = 1;
+const IN_SECTION = 0.7;
+const IN_ANSWER = 0.75;
+/** Another form of the same root is a little less certain than the word itself. */
+const OTHER_FORM = 0.85;
+/** Entries compared closely after the quick search. */
+const COMPARED = 250;
+/** Books of running text: their headings are not questions. */
+const PROSE = new Set([1, 5, 6]);
+
+type Posting = { ids: number[]; worth: number[] };
+type BankIndex = { words: Map<string, Posting>; roots: Map<string, Posting>; asked: (Meaning[] | undefined)[] };
+const indexes = new WeakMap<BankEntry[], BankIndex>();
+
+/** Lists, for every word and root, the entries that hold it. Built once, with the first question. */
+function indexOf(entries: BankEntry[]): BankIndex {
+  const ready = indexes.get(entries);
+  if (ready) return ready;
+  const words = new Map<string, Posting>();
+  const roots = new Map<string, Posting>();
+  const put = (map: Map<string, Posting>, key: string, row: number, worth: number) => {
+    let posting = map.get(key);
+    if (!posting) map.set(key, posting = { ids: [], worth: [] });
+    // Parts are read best first, so the first mention of a word in an entry is the one that counts.
+    if (posting.ids[posting.ids.length - 1] === row) return;
+    posting.ids.push(row);
+    posting.worth.push(worth);
+  };
+  entries.forEach((entry, row) => {
+    for (const [text, worth] of [[entry.question, IN_QUESTION], [entry.section, IN_SECTION], [entry.keywords, IN_ANSWER]] as const) {
+      if (!text) continue;
+      for (const { word, root, alt } of meaningsOf(text)) {
+        put(words, word, row, worth);
+        put(roots, root, row, worth);
+        if (alt) put(roots, alt, row, worth);
+      }
+    }
+  });
+  const index: BankIndex = { words, roots, asked: [] };
+  indexes.set(entries, index);
+  return index;
 }
 
-/** Share of the word groups that `words` holds, as a whole word or the start of one. */
-function share(groups: string[][], words: string): number {
-  if (!groups.length) return 0;
-  const found = groups.filter((group) => group.some((form) => words.includes(` ${form} `) || (form.length >= 3 && words.includes(` ${form}`)))).length;
-  return found / groups.length;
+type Aim = QuestionFocus | "why" | null;
+/** What a question asks to be told, so "when" is not answered by "who". */
+function aimOf(question: string): Aim {
+  const { focus, search } = understandQuestion(normalizeArabic(readable(question)));
+  if (/(?:^| )(?:لماذا|سبب|اسباب|الحكمه|عله)(?= |$)/.test(search)) return "why";
+  // "سيف الله المسلول مين؟", "... فمن هم؟": the asking word may come last.
+  return focus ?? (/ ف?من(?: (?:هو|هي|هم|هما))?$/.test(search) ? "who" : null);
+}
+
+const NUMBER = /[0-9\u0660-\u0669\u06F0-\u06F9]|(?:^| )[وب]?(?:ال)?(?:واحد|مره|مرتين|اثن|ثلاث|اربع|خمس|ست|سبع|ثمان|تسع|عشر|مئ|مائ|الف)/;
+/** True when a text tells the sort of thing asked for: a number for "how many", a reason for "why"... */
+function tells(aim: Aim, text: string): boolean {
+  const norm = normalizeArabic(text);
+  if (aim === "count") return NUMBER.test(norm);
+  if (aim === "when") return NUMBER.test(norm) || hasAnswerCue(norm, "when");
+  return aim === "why" ? hasAnswerCue(norm, "why") : true;
+}
+
+/** Words of a long text must meet within this many words for it to speak of the question. */
+const NEAR = 15;
+function speaksOf(asked: Meaning[], text: string): boolean {
+  const last = asked.map(() => -Infinity);
+  const needed = asked.length - Math.floor(asked.length / 5);
+  return normalizeArabic(text).split(" ").some((word, at) => {
+    const meaning = meaningOf(word);
+    if (!meaning) return false;
+    asked.forEach(({ root }, i) => { if (root === meaning.root || root === meaning.alt) last[i] = at; });
+    return last.filter((seen) => at - seen <= NEAR).length >= needed;
+  });
 }
 
 /**
- * Stored questions that answer the question, best first. A stored question is a direct
- * answer when it holds every word asked about and asks about little else; one that only
- * holds every word (a long question covering many points) is kept as a related passage.
+ * Stored questions that answer the question, best first, however it is worded. Every word
+ * weighs by how rare it is. A stored question is a direct answer when it speaks of all
+ * that was asked, asks about little else, and wants the same thing told (a time, a person,
+ * a number...). One whose answer holds the asked words is kept as a related passage.
  */
-export function matchBank(question: string, entries: BankEntry[], limit = 3, kind: QuestionKind = understandQuestion(normalizeArabic(question)).kind): BankMatch[] {
-  const groups = wordGroups(question);
-  if (!groups.length) return [];
-  const asked = wordsOf(understandQuestion(normalizeArabic(question)).search);
-  const found: BankMatch[] = [];
-  for (const entry of entries) {
-    const forward = share(groups, entry.words);
-    if (forward < 0.66) continue;
-    entry.ownWords ??= wordGroups(entry.question);
-    const reverse = share(entry.ownWords, asked);
-    const direct = (forward === 1 && reverse >= 0.5) || (groups.length >= 3 && reverse >= 0.6);
-    // A long fiqh question that mentions the words of a history question is not about it.
-    const related = forward === 1 && groups.length >= 2 && (!entry.fiqh || kind !== "story");
-    if (direct || related) found.push({ entry, forward, reverse, direct });
+export function matchBank(question: string, entries: BankEntry[], limit = 3, kind: QuestionKind = understandQuestion(normalizeArabic(readable(question))).kind): BankMatch[] {
+  const index = indexOf(entries);
+  const count = (root: string) => index.roots.get(root)?.ids.length ?? 0;
+  const asked = meaningsOf(readable(question), true).map((meaning) => (meaning.alt && count(meaning.alt) > 3 * count(meaning.root) ? { word: meaning.alt, root: meaning.alt } : meaning));
+  if (!asked.length) return [];
+  const rarity = ({ word, root }: Meaning) => (OPTIONAL.has(word) ? 0.4 : 1) * Math.log(1 + entries.length / (1 + count(root)));
+  const total = asked.reduce((sum, meaning) => sum + rarity(meaning), 0);
+  const scores = new Map<number, number>();
+  const held = new Map<number, number>();
+  // A short question must be met in full; a longer one may hold a word the books put otherwise.
+  const essential = asked.filter(({ word }) => !OPTIONAL.has(word));
+  const required = new Set(essential.length ? essential : asked);
+  const needed = required.size - Math.floor(required.size / 5);
+  const inQuestion = new Map<number, number>();
+  for (const meaning of asked) {
+    const weight = rarity(meaning);
+    const hits = new Map<number, number>();
+    for (const [posting, factor] of [[index.roots.get(meaning.root), OTHER_FORM], [index.words.get(meaning.word), 1]] as const) {
+      posting?.ids.forEach((row, i) => hits.set(row, Math.max(hits.get(row) ?? 0, (posting.worth[i] ?? 0) * factor)));
+    }
+    for (const [row, worth] of hits) {
+      scores.set(row, (scores.get(row) ?? 0) + worth * weight);
+      if (required.has(meaning) && worth !== IN_SECTION && worth !== IN_SECTION * OTHER_FORM) held.set(row, (held.get(row) ?? 0) + 1);
+      if (worth >= IN_QUESTION * OTHER_FORM) inQuestion.set(row, (inQuestion.get(row) ?? 0) + weight);
+    }
   }
-  found.sort((a, b) => Number(b.direct) - Number(a.direct) || b.forward + b.reverse - (a.forward + a.reverse) || a.entry.question.length - b.entry.question.length);
+  const aim = aimOf(question);
+  const decisive = asked.filter(({ word }) => DECISIVE.has(word));
+  const words = new Set(asked.map(({ word }) => word));
+  const roots = new Set(asked.map(({ root }) => root));
+  const found: (BankMatch & { score: number })[] = [];
+  for (const [row, sum] of Array.from(scores).sort((a, b) => b[1] - a[1]).slice(0, COMPARED)) {
+    const entry = entries[row];
+    const forward = sum / total;
+    if (!entry || forward < 0.55 || (held.get(row) ?? 0) < needed) continue;
+    const own = index.asked[row] ??= meaningsOf(entry.question);
+    if (decisive.some(({ word }) => !own.some((meaning) => meaning.word === word))) continue;
+    let ownTotal = 0;
+    let shared = 0;
+    for (const meaning of own) {
+      const weight = rarity(meaning);
+      ownTotal += weight;
+      if (words.has(meaning.word)) shared += weight;
+      else if (roots.has(meaning.root) || (meaning.alt && roots.has(meaning.alt))) shared += weight * OTHER_FORM;
+    }
+    const reverse = ownTotal ? shared / ownTotal : 0;
+    const spoken = (inQuestion.get(row) ?? 0) / total;
+    const other = aimOf(entry.question);
+    const sameAim = aim === other || (aim === "yesno" && (!!other || kind === "ruling"));
+    const extra = own.some(({ word }) => DECISIVE.has(word) && !words.has(word));
+    const clash = !sameAim && !!aim && (!!other || aim === "why");
+    const score = forward * 0.6 + reverse * 0.4 + (sameAim ? 0.08 : clash ? -0.2 : 0) - (extra ? 0.2 : 0);
+    const direct = !clash && !extra && ((spoken >= 0.8 && reverse >= 0.5) || (spoken >= 0.6 && forward >= 0.68 && reverse >= 0.68));
+    // A long fiqh question that mentions the words of a history question is not about it.
+    const about = (reverse >= 0.45 && own.length >= 2) || (PROSE.has(entry.sourceIndex) && (spoken >= 0.4 || asked.length >= 3))
+      || (spoken >= 0.95 && (asked.length >= 3 || own.length <= 6 || (!!aim && sameAim)))
+      // A short answer that itself names what was asked about.
+      || (forward - spoken >= 0.3 && entry.keywords.split(" ").length <= 6);
+    const related = forward >= 0.7 && asked.length >= 2 && about && (!entry.fiqh || kind !== "story");
+    if (direct || related) found.push({ entry, forward, reverse, direct, score });
+  }
+  found.sort((a, b) => Number(b.direct) - Number(a.direct) || b.score - a.score || a.entry.question.length - b.entry.question.length);
+  // Next to a stored question that asks the very same thing, looser ones only distract.
+  const floor = (found[0]?.score ?? 0) * (found[0]?.direct ? 0.85 : 0.75);
   const seen = new Set<string>();
   return found.filter((match) => {
     const key = normalizeArabic(match.entry.question);
-    if (seen.has(key)) return false;
+    if (match.score < floor || seen.has(key)) return false;
     seen.add(key);
     return true;
-  }).slice(0, limit);
+  }).slice(0, limit).map(({ entry, forward, reverse, direct }) => ({ entry, forward, reverse, direct }));
 }
 
 /** Edits (a letter changed, dropped, added, or two swapped) between two words, stopping past `max`. */
@@ -168,6 +283,8 @@ export function correctSpelling(question: string, known: Pick<Bank, "vocabulary"
 }
 
 const LONG_ANSWER = 900;
+/** Matches opened and checked before the best three are quoted. */
+const CHECKED = 8;
 const KEPT_REFERENCE = 6000;
 const label = (entry: BankEntry) => (entry.section ? `${entry.source} — ${entry.section}` : entry.source);
 const shorten = (text: string, most: number) => (text.length > most ? `${text.slice(0, most).trim()}…` : text);
@@ -176,9 +293,14 @@ export type BankAnswer = { direct: string; related: string; references: CorpusEn
 
 /** The bank's part of an answer: the direct answer in its own words, then related passages, each with its book. */
 export async function answerFromBank(question: string, entries: BankEntry[], kind?: QuestionKind): Promise<BankAnswer | null> {
-  const matches = matchBank(question, entries, 3, kind);
+  const matches = matchBank(question, entries, CHECKED, kind);
   if (!matches.length) return null;
-  const read = (await Promise.all(matches.map(async (match) => ({ match, text: (await readBankAnswer(match.entry).catch(() => "")).trim() })))).filter((item) => item.text);
+  const aim = aimOf(question);
+  const asked = meaningsOf(readable(question), true);
+  const read = (await Promise.all(matches.map(async (match) => ({ match, text: (await readBankAnswer(match.entry).catch(() => "")).trim() }))))
+    // A related passage is quoted only when its own words do speak of the question and tell what was asked for.
+    .filter(({ match, text }) => text && (match.direct ? aim === aimOf(match.entry.question) || tells(aim, text) : tells(aim, text) && (text.length < 400 || speaksOf(asked, `${match.entry.question} ${text}`))))
+    .slice(0, 3);
   if (!read.length) return null;
   const quote = (text: string) => (text.length > LONG_ANSWER ? pickExcerpts(text, question, 3, 500).join("\n\n…\n\n") : text);
   const block = ({ match, text }: (typeof read)[number]) => `**«${shorten(match.entry.question, 220)}»**\n\n${quote(text)} *(${label(match.entry)})* [qa:${match.entry.id}]`;
